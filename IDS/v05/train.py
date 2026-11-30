@@ -21,17 +21,17 @@ from torch.utils.data import DataLoader
 
 try:
     from IDS.v05.config import Config
-    from IDS.v05.data import build_streams,build_cdl,build_datasets
+    from IDS.v05.data import build_streams,build_cdl,build_datasets,build_point_sources,pss_xy
     from IDS.v05.model import build_model
     from IDS.v05.trainer import Trainer,scheduled_value
-    from IDS.v05.inference import Inferencer,r2_score
+    from IDS.v05.inference import Inferencer,r2_score,frame_point_rate,cems_frame_rate,compare_cems
 except ImportError:
     logging.warning('assuming modules are here')
     from config import Config
-    from data import build_streams,build_cdl,build_datasets
+    from data import build_streams,build_cdl,build_datasets,build_point_sources,pss_xy
     from model import build_model
     from trainer import Trainer,scheduled_value
-    from inference import Inferencer, r2_score
+    from inference import Inferencer,r2_score,frame_point_rate,cems_frame_rate,compare_cems
 
 def epoch_loss_kws(cfg,epoch):
     '''loss configs with the weights of this epoch, as Trainer.train_epoch needs'''
@@ -57,14 +57,15 @@ def is_better(value,best_value,mode):
     raise ValueError(f'best model mode must be min or max, not {mode}')
 
 
-def run(config,streams=None,cdl=None,device=None,return_models=False):
+def run(config,streams=None,cdl=None,point_sources=None,device=None,return_models=False):
     '''
     train one model per fold and hp combination. saves loss.csv and best/final 
     models in experiment.run_dir
-    streams,cdl:
-        prebuilt by build_streams/build_cdl, so repeated runs skip the slow 
-        loading; built here if None. rebuild them after changing what they 
-        depend on: split, stream entries (specs, domain, fields, ...), or cdl
+    streams,cdl,point_sources:
+        prebuilt by build_streams/build_cdl/build_point_sources (a tuple of 
+        pss_df and cems), so repeated runs skip the slow loading; built here if 
+        None. rebuild them after changing what they depend on: split, stream 
+        entries (specs, domain, fields, ...), cdl, or pss
     returns:
         loss_df, epochs as index, columns as fold{i}_hp{j}_{metric}
         trained models if return_models
@@ -72,26 +73,38 @@ def run(config,streams=None,cdl=None,device=None,return_models=False):
     logger = logging.getLogger(__name__)
     device = device or torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     run_dir = config.experiment.run_dir
-    if config.model.point.enabled:
-        raise NotImplementedError('point sources come back later; set model.point.enabled to False')
     
     torch.manual_seed(config.experiment.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed(config.experiment.seed)
         torch.cuda.manual_seed_all(config.experiment.seed)
     
+    # point sources once (unless given); cems is None for a csv catalog
+    pss_x,pss_y,cems = None,None,None
+    if config.model.point.enabled:
+        pss_df,cems = point_sources or build_point_sources(config)
+        pss_x,pss_y = pss_xy(pss_df)
+    do_cems = cems is not None
+    
     # data: streams and cdl once (unless given), datasets per fold
     do_infer = config.saving.inference.enabled
     if streams is None:
-        # infer frames only if inference runs during training
-        roles = ('train','val','infer') if do_infer else ('train','val')
+        # infer frames only for inference during training or the cems check
+        roles = ('train','val','infer') if (do_infer or do_cems) else ('train','val')
         streams = build_streams(config,roles=roles)
     if cdl is None:
         cdl = build_cdl(config)
     # infer datasets use all dates, the same for every fold and hp
-    infer_dss = build_datasets(config,streams,cdl=cdl,role='infer') if do_infer else {}
-    if do_infer and not infer_dss:
-        logger.warning('inference is enabled, but streams have no infer frames')
+    infer_dss = build_datasets(config,streams,cdl=cdl,role='infer') if (do_infer or do_cems) else {}
+    if (do_infer or do_cems) and not infer_dss:
+        logger.warning('inference or the cems check is enabled, but streams have no infer frames')
+    # cems rates at infer frames, once; training only changes the learned rates
+    if do_cems:
+        cems_rates = {
+            name:cems_frame_rate(cems,pss_df,ds.frame_df,
+                                 rolling_window=config.data.pss.cems.rolling_window)
+            for name,ds in infer_dss.items()
+        }
     
     epochs = np.arange(config.training.start_epoch,config.training.end_epoch)
     cfgs = config.get_hp_combinations() if config.hp_tuning.enabled else [config]
@@ -100,6 +113,8 @@ def run(config,streams=None,cdl=None,device=None,return_models=False):
         models = np.empty((config.data.split.nfold,len(cfgs)),dtype=object)
     if config.saving.inference.enabled:
         infer_outs = np.empty((config.data.split.nfold,len(cfgs)),dtype=object)
+    if do_cems:
+        cems_outs = np.empty((config.data.split.nfold,len(cfgs)),dtype=object)
     for ifold in range(config.data.split.nfold):
         train_dss = build_datasets(config,streams,cdl=cdl,ifold=ifold,role='train')
         val_dss = build_datasets(config,streams,cdl=cdl,ifold=ifold,role='val')
@@ -112,7 +127,7 @@ def run(config,streams=None,cdl=None,device=None,return_models=False):
         }
         for ihp,cfg in enumerate(cfgs):
             prefix = f'fold{ifold}_hp{ihp}_'
-            model = build_model(cfg)
+            model = build_model(cfg,pss_x=pss_x,pss_y=pss_y)
             if cfg.model.pretrained_model_path:
                 checkpoint = torch.load(cfg.model.pretrained_model_path,map_location='cpu')
                 model.load_state_dict(checkpoint['model_state_dict'])
@@ -159,6 +174,16 @@ def run(config,streams=None,cdl=None,device=None,return_models=False):
                 if val_loaders:
                     result['val_loss_mean'] = np.mean(
                         [result[f'val_loss_{name}'] for name in val_loaders])
+                # point sources vs CEMS, at the frames of each infer dataset
+                if do_cems:
+                    pser_dfs = {}
+                    for name,infer_ds in infer_dss.items():
+                        point_rate = frame_point_rate(trainer.model,infer_ds.frame_df)
+                        pser_dfs[name],cor = compare_cems(
+                            point_rate,cems_rates[name],infer_ds.frame_df,pss_df)
+                        # pooled over all rows, and the median over (facility, hour) units
+                        result[f'cems_cor_{name}'] = cor['all']
+                        result[f'cems_cor_median_{name}'] = cor.drop('all').median()
                 epoch_results.append({prefix+k:v for k,v in result.items()})
                 loss_df = pd.DataFrame(epoch_results,index=epochs[:len(epoch_results)])
                 trainer.lr_scheduler.step()
@@ -214,6 +239,13 @@ def run(config,streams=None,cdl=None,device=None,return_models=False):
             # end of epoch loop
             if cfg.saving.inference.enabled:
                 infer_outs[ifold,ihp] = infer_epochs
+            if do_cems:
+                # learned vs cems of the last epoch
+                cems_outs[ifold,ihp] = pser_dfs
+                if cfg.saving.point.save_pser_df:
+                    for name,pser_df in pser_dfs.items():
+                        pser_df.to_pickle(os.path.join(
+                            run_dir,f'pser_df_{name}_fold{ifold}_hp{ihp}.pkl'))
             if return_models:
                 models[ifold,ihp] = trainer.model
             if cfg.saving.final_model.enabled:
@@ -231,6 +263,8 @@ def run(config,streams=None,cdl=None,device=None,return_models=False):
         run_output['models'] = models
     if config.saving.inference.enabled:
         run_output['infer'] = infer_outs
+    if do_cems:
+        run_output['cems'] = cems_outs
     return run_output
 
 

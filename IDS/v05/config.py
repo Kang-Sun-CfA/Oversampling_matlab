@@ -31,8 +31,8 @@ NO2_DEFAULT_CONFIG = {
             'start':None,'end':None,
             'local_hours':[13.5],
             'grid_size':0.1,# block_reduce target; native grid if equal
-                # streams sharing a psf: same instrument and DD method
-                'psf_idx':0,
+            # streams sharing a psf: same instrument and DD method
+            'psf_idx':0,
             'domain':{'west':-104,'east':-80.5,'south':36,'north':46},
             # fields aggregated by Stream; must include var_names, and _xy/_rs 
             # if random_error is xy_rs
@@ -132,6 +132,9 @@ NO2_DEFAULT_CONFIG = {
             'lcc_path':'/projects/academic/kangsun/data/GIS_data/CDL/fractions/lcc.csv',
             'years':[2020,2021,2022,2023,2024,2025],
             'cafo':{'enabled':False,'scaling':1.,'paths':None},
+            # scale of each cdl channel (name_codes, cafo if enabled, then the 
+            # remaining class), as a prior on emission intensity; 1 = unscaled
+            'channel_scales':1.,
             'name_codes':[
                 ['corn',[1]],['soybean',[5]],['wheat',[22,23,24]],
                 ['dev_o',[121]],['dev_l',[122]],['dev_m',[123]],['dev_h',[124]]
@@ -153,7 +156,10 @@ NO2_DEFAULT_CONFIG = {
                 'emissions/%Y/%m/%d/%Y%m%d.csv',
                 'n_facility_with_most_NOx':50,
                 'fid_blacklist':[2876,1167],
-                'local_hours':[13],
+                # None loads all hours; each frame is compared at the CEMS hour 
+                # holding its local hour (13 for 13.5). a list, e.g., [13] for 
+                # tropomi only, lhs list for tempo
+                'local_hours':None,
                 'rolling_window':'30d'
             }
         }
@@ -240,7 +246,7 @@ NO2_DEFAULT_CONFIG = {
         },
         'final_model':{'enabled':True},
         'inference':{
-            'enabled':True,'log_every':5,'stats_months':[[5,6,7,8,9]],
+            'enabled':False,'log_every':5,'stats_months':None,
             'save_fields':None # choose from ['target','predict','predictor','component']
         }
     }
@@ -263,7 +269,7 @@ NH3_DEFAULT_CONFIG = {
         # split by date, shared by all streams, so a date is never validation 
         # in one stream and training in another. start/end should cover all time
         'split':{
-            'nfold':1,'val_interval':'1M','val_fraction':0.,'seed':None,
+            'nfold':1,'val_interval':'1M','val_fraction':0.2,'seed':None,
             'start':'2020-01-01','end':'2020-12-31'
         },
         # streams: one per (instrument product, grid), accumulating unit frames to
@@ -424,6 +430,9 @@ NH3_DEFAULT_CONFIG = {
             'heartland_CDL_0.10_%Y.nc',
             'lcc_path':'/projects/academic/kangsun/data/GIS_data/CDL/fractions/lcc.csv',
             'years':[2019,2020,2021],
+            # scale of each cdl channel (name_codes, cafo if enabled, then the 
+            # remaining class), as a prior on emission intensity; 1 = unscaled
+            'channel_scales':1.,
             'cafo':{
                 'enabled':True,'scaling':100.,
                 'paths':{
@@ -454,7 +463,10 @@ NH3_DEFAULT_CONFIG = {
                 'emissions/%Y/%m/%d/%Y%m%d.csv',
                 'n_facility_with_most_NOx':50,
                 'fid_blacklist':[2876,1167],
-                'local_hours':[13],
+                # None loads all hours; each frame is compared at the CEMS hour 
+                # holding its local hour (13 for 13.5). a list, e.g., [13] for 
+                # tropomi only, saves memory
+                'local_hours':None,
                 'rolling_window':'30d'
             }
         }
@@ -739,6 +751,10 @@ class Config:
         if not self._config.data.pss.enabled and self._config.model.point.enabled:
             self.logger.warning('point mlp cannot be enabled without pss data!')
             self._config.model.point.enabled = False
+        pss = self._config.data.pss
+        if pss.enabled and not (pss.csv.enabled or pss.cems.enabled):
+            self.logger.error('pss is enabled, but neither pss.csv nor pss.cems is')
+        self.check_cdl_scales()
         exp = self._config.experiment
         data = self._config.data
         hp_tuning = self._config.hp_tuning
@@ -766,6 +782,27 @@ class Config:
                 n_combinations = len(hp_values_lists[0])
                 if not all(len(l) == n_combinations for l in hp_values_lists):
                     self.logger.error("All hp lists must have the same length!")
+
+    def check_cdl_scales(self):
+        '''channel_scales: 1, or one scale per cdl channel; warn if cafo is scaled twice'''
+        cc = self._config.data.cdl
+        if not cc.enabled:
+            return
+        channel_scales = cc.get('channel_scales',1.)
+        ncafo = len(cc.cafo.paths) if cc.cafo.enabled else 0
+        nchannel = len(cc.name_codes)+ncafo+1 # +1: the remaining class
+        if isinstance(channel_scales,list):
+            if len(channel_scales) != nchannel:
+                self.logger.error(
+                    f'cdl.channel_scales has {len(channel_scales)} values, but cdl has '
+                    f'{nchannel} channels ({len(cc.name_codes)} name_codes, {ncafo} cafo, 1 remaining)')
+            scales_set = any(s != 1 for s in channel_scales)
+        else:
+            scales_set = channel_scales != 1
+        if scales_set and cc.cafo.enabled and cc.cafo.scaling != 1:
+            self.logger.warning(
+                'both cdl.channel_scales and cdl.cafo.scaling are set; cafo channels '
+                'get their product')
 
     def check_streams_and_datasets(self):
         '''

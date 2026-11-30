@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 import logging
 import torch
 from torch.utils.data import DataLoader
@@ -24,6 +25,81 @@ def r2_score(predict,target):
     return 1-residual/total
 
 
+def frame_point_rate(model,frame_df,device=None):
+    '''
+    learned point-source rates at the raw time of each frame
+    frame_df:
+        e.g., CropDataset.frame_df, with columns t and local_hour
+    returns:
+        [nframe,nsource], mol s-1
+    '''
+    device = device or next(model.parameters()).device
+    time = torch.tensor(frame_df[['t','local_hour']].to_numpy(),dtype=torch.float32)
+    model.eval()
+    with torch.no_grad():
+        return model.get_point_rate(time.to(device)).cpu().numpy()
+
+
+def cems_frame_rate(cems,pss_df,frame_df,rolling_window=None):
+    '''
+    CEMS rates matched to frames, computed once as they do not change in training.
+    CEMS rates are hourly by local_dt, the beginning of the operating hour, so a 
+    frame at local hour 13.5 takes CEMS hour 13 (13:00-14:00), averaged over 
+    the frame's interval
+    rolling_window:
+        optional smoothing within each hour's series, e.g., '30d' as v04
+    returns:
+        [nframe,nsource] mol s-1, nan where CEMS has no data
+    '''
+    hours = np.floor(frame_df['local_hour'].to_numpy()).astype(int)
+    rate = np.full((len(frame_df),len(pss_df)),np.nan)
+    fids_with_data = set(cems.fedf.index.get_level_values(0))
+    for isource,fid in enumerate(pss_df.index):
+        if fid not in fids_with_data:
+            continue
+        series = cems.fedf.loc[fid]['NOx (mol/s)']
+        for hour in np.unique(hours):
+            # one series per operating hour, so smoothing never mixes hours
+            hourly = series[series.index.hour == hour]
+            if rolling_window:
+                hourly = hourly.rolling(rolling_window,center=True).mean()
+            for iframe in np.where(hours == hour)[0]:
+                start,end = frame_df['start'].iloc[iframe],frame_df['end'].iloc[iframe]
+                in_frame = (hourly.index >= start) & (hourly.index < end)
+                rate[iframe,isource] = hourly[in_frame].mean()
+    return rate
+
+
+def compare_cems(point_rate,cems_rate,frame_df,pss_df):
+    '''
+    learned point-source rates vs CEMS. the basic unit is a facility at a local 
+    hour, e.g., 2167_lh13; tropomi has one unit per facility, tempo several
+    point_rate,cems_rate:
+        [nframe,nsource], learned rates at frame times and cems_frame_rate
+    returns:
+        pser_df: one row per (frame, source), with unit, learned, and cems
+        cor: pd.Series of correlations over frames per unit, and 'all' over all 
+            rows, which also reflects size differences between sources
+    '''
+    nframe,nsource = point_rate.shape
+    hours = np.floor(frame_df['local_hour'].to_numpy()).astype(int)
+    fids = np.tile(pss_df.index.to_numpy(),nframe)
+    pser_df = pd.DataFrame({
+        'fid':fids,
+        'local_hour':np.repeat(frame_df['local_hour'].to_numpy(),nsource),
+        'start':np.repeat(frame_df['start'].to_numpy(),nsource),
+        'end':np.repeat(frame_df['end'].to_numpy(),nsource),
+        'learned':point_rate.ravel(),
+        'cems':cems_rate.ravel()
+    })
+    pser_df['unit'] = [f'{fid}_lh{hour}' for fid,hour in zip(fids,np.repeat(hours,nsource))]
+    cor = pd.Series({
+        unit:df['learned'].corr(df['cems']) for unit,df in pser_df.groupby('unit')
+    })
+    cor['all'] = pser_df['learned'].corr(pser_df['cems'])
+    return pser_df,cor
+
+
 class Inferencer:
     '''
     run trained models over a CropDataset, typically of the infer role (fixed 
@@ -41,11 +117,14 @@ class Inferencer:
         self.models = [model.to(self.device).eval() for model in models]
     
     @classmethod
-    def from_checkpoints(cls,config,paths,device=None):
-        '''models built from config, with weights from checkpoint files'''
+    def from_checkpoints(cls,config,paths,device=None,pss_x=None,pss_y=None):
+        '''
+        models built from config, with weights from checkpoint files. pss_x/pss_y 
+        are needed with point sources, the same as in training, see data.pss_xy
+        '''
         models = []
         for path in paths:
-            model = build_model(config)
+            model = build_model(config,pss_x=pss_x,pss_y=pss_y)
             checkpoint = torch.load(path,map_location='cpu')
             model.load_state_dict(checkpoint['model_state_dict'])
             models.append(model)

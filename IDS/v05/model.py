@@ -562,8 +562,8 @@ class FluxCombiner(nn.Module):
 def build_model(config,pss_x=None,pss_y=None):
     '''
     FluxCombiner from config.model. out_channels follows v04: one per xname, 
-    with cdl counting its classes (name_codes plus the remaining class). the 
-    psf gets one parameter set per psf_idx used by the streams
+    with cdl counting its classes (name_codes + cafos + the remaining class).  
+    the psf gets one parameter set per psf_idx used by the streams
     pss_x,pss_y:
         [n_sources] tensors of point-source lon/lat, normalized by wesnmost; 
         needed if model.point.enabled

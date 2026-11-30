@@ -966,13 +966,74 @@ def build_cdl(config):
     cdl = CDL(lcc_path=cc.lcc_path)
     cdl.read_nc(filenames,cc.years)
     if not cc.cafo.enabled:
-        return cdl.combine(cc.name_codes)
+        cdl = cdl.combine(cc.name_codes)
     else:
         ngroup = len(cc.name_codes)
         ncafo = len(cc.cafo.paths)
         cdl = cdl.combine_cafo(cc.name_codes,cc.cafo.paths)
         cdl.data[:,ngroup:ngroup+ncafo] *= cc.cafo.scaling
-        return cdl
+    # scale of each channel, as a prior on emission intensity; 1 = unscaled
+    channel_scales = cc.get('channel_scales',1.)
+    if np.ndim(channel_scales) > 0:
+        if len(channel_scales) != cdl.data.shape[1]:
+            raise ValueError(
+                f'cdl.channel_scales has {len(channel_scales)} values for '
+                f'{cdl.data.shape[1]} cdl channels')
+        cdl.data *= np.asarray(channel_scales,dtype=cdl.data.dtype)[None,:,None,None]
+    elif channel_scales != 1:
+        cdl.data *= channel_scales
+    return cdl
+
+
+def build_point_sources(config):
+    '''
+    point sources as v04: a csv (index: source id; columns latitude, longitude), 
+    or the CEMS facilities with the most NOx, minus fid_blacklist. either way, 
+    only sources in a box covering all streams. pss_x/pss_y columns are lon/lat 
+    normalized by wesnmost, as the spatial meshes of CropDataset
+    returns:
+        pss_df, and the CEMS object for evaluation (None for csv)
+    '''
+    data = config.data
+    pc = data.pss
+    west = min(sc.domain.west for sc in data.streams)
+    east = max(sc.domain.east for sc in data.streams)
+    south = min(sc.domain.south for sc in data.streams)
+    north = max(sc.domain.north for sc in data.streams)
+    cems = None
+    if pc.csv.enabled:
+        pss_df = pd.read_csv(pc.csv.path,index_col=0)
+    elif pc.cems.enabled:
+        from CAREER.campd import CEMS
+        cems = CEMS(
+            start_dt=pd.Timestamp(data.split.start),end_dt=pd.Timestamp(data.split.end),
+            west=west,east=east,south=south,north=north,
+            attributes_path_pattern=pc.cems.attributes_path_pattern,
+            emissions_path_pattern=pc.cems.emissions_path_pattern
+        )
+        cems.subset_facilities(n_facility_with_most_NOx=pc.cems.n_facility_with_most_NOx)
+        # local_hours set by hand to the overpass, e.g., [13] for a 13.5 stream
+        cems.get_facilities_emission_rate(local_hours=pc.cems.local_hours)
+        pss_df = cems.fadf.loc[~cems.fadf.index.isin(pc.cems.fid_blacklist)].copy()
+    else:
+        raise ValueError('pss is enabled, but neither pss.csv nor pss.cems is!')
+    inside = (
+        (pss_df['longitude'] >= west) & (pss_df['longitude'] <= east) &
+        (pss_df['latitude'] >= south) & (pss_df['latitude'] <= north)
+    )
+    pss_df = pss_df.loc[inside].copy()
+    wesn = data.wesnmost
+    pss_df['pss_x'] = (pss_df['longitude']-wesn.westmost)/(wesn.eastmost-wesn.westmost)
+    pss_df['pss_y'] = (pss_df['latitude']-wesn.southmost)/(wesn.northmost-wesn.southmost)
+    return pss_df,cems
+
+
+def pss_xy(pss_df):
+    '''normalized point-source coordinates as tensors, as build_model needs'''
+    return (
+        torch.tensor(pss_df['pss_x'].to_numpy(),dtype=torch.float32),
+        torch.tensor(pss_df['pss_y'].to_numpy(),dtype=torch.float32)
+    )
 
 
 def build_datasets(config,streams,cdl=None,ifold=0,role=None):
