@@ -215,3 +215,358 @@ class Inferencer:
         result['valid_mask'] = ds.valid_mask
         result.update(frame_df=ds.frame_df,xgrid=ds.xgrid,ygrid=ds.ygrid)
         return result
+
+
+# physical units of fields, as in the l3 files; fields not listed get no units
+PHYSICAL_UNITS = {
+    'column_amount_DD':'mol m-2 s-1',
+    'column_amount':'mol m-2',
+    'surface_altitude_DD':'mol m-1 s-1',# omega u0 dot grad(z0)
+    'terrain_height_DD':'mol m-1 s-1',
+    'cdl':'1', # area fractions
+}
+
+def get_channel_info(config,stream_cfg):
+    '''
+    name, scale, units and psf flag of each unet/predictor channel, following 
+    model.xnames; cdl expands to name_codes, cafo channels (if enabled), and 
+    the remaining class 'other', in the order build_cdl gives them
+    returns:
+        pd.DataFrame, one row per channel
+    '''
+    var_scales = dict(zip(stream_cfg.var_names,stream_cfg.var_scales))
+    rows = []
+    for xname in config.model.xnames:
+        if xname == 'cdl':
+            cc = config.data.cdl
+            names = [name for name,codes in cc.name_codes]
+            cafo_names = []
+            if cc.cafo.enabled:
+                paths = cc.cafo.paths
+                cafo_names = list(paths.keys()) if isinstance(paths,dict) else \
+                [f'cafo{i}' for i in range(len(paths))]
+            names = names+[f'cafo_{name}' for name in cafo_names]+['other']
+            scales = np.ones(len(names))*np.asarray(cc.get('channel_scales',1.))
+            ngroup = len(cc.name_codes)
+            scales[ngroup:ngroup+len(cafo_names)] *= cc.cafo.scaling
+            for name,scale in zip(names,scales):
+                rows.append(dict(name=name,source='cdl',scale=scale,
+                                 units=PHYSICAL_UNITS['cdl']))
+        elif xname == 'gia':
+            rows.append(dict(name='gia',source='gia',scale=stream_cfg.var_scales[0],
+                             units='m-2'))
+        else:
+            if xname not in var_scales:
+                raise ValueError(f'{xname} is neither cdl, gia, nor in var_names!')
+            rows.append(dict(name=xname,source=xname,scale=var_scales[xname],
+                             units=PHYSICAL_UNITS.get(xname)))
+    channel_df = pd.DataFrame(rows)
+    # chemistry/topography channels skip the psf
+    skip = config.model.psf.unet_skip_channels if config.model.psf.enabled else []
+    channel_df['psf_applied'] = [int(i not in skip) for i in range(len(channel_df))]
+    return channel_df
+ 
+
+def _attr_value(value):
+    '''a value netCDF attributes accept: numbers, number lists, or strings'''
+    if value is None:
+        return 'None'
+    if isinstance(value,bool):
+        return int(value)
+    if isinstance(value,(int,float,np.number,str)):
+        return value
+    if isinstance(value,(list,tuple)) and all(
+        isinstance(v,(int,float,np.number)) and not isinstance(v,bool) for v in value):
+        return list(value)
+    return str(value)
+
+ 
+def save_infer_nc(
+    infer_out,config,path,ds_name=None,
+    fields=('predict','target','predictor','component'),
+    physical=True,mean_models=False,pss_df=None,extra_attrs=None,dump_config=False
+):
+    '''
+    save Inferencer.infer results as netCDF, with dimensions and attributes 
+    described from config
+    infer_out:
+        output of Inferencer.infer; 'component' is computed if asked and missing
+    config:
+        the Config of the models
+    ds_name:
+        name of the infer dataset in config.data.datasets, which gives its stream;
+        None works if config has one enabled infer dataset
+    fields:
+        any of predict, target, valid_mask, unet_out, predictor, component, 
+        point_flux, point_rate
+    physical:
+        True divides out var_scales/cdl scales, so values are in physical units 
+        with the l3 sign convention; False stores model units (physical x scale)
+    mean_models:
+        average over models (folds, seeds) and drop the model dimension
+    pss_df:
+        point-source table of build_point_sources, for source ids and locations
+    extra_attrs:
+        more global attributes, e.g., {'checkpoints':'...','contact':'...'}
+    dump_config:
+        whether to save all config dict in global attr
+    '''
+    from netCDF4 import Dataset as Ds_nc
+    import yaml
+    
+    # dataset and stream of these results
+    infer_dcs = [d for d in config.data.datasets
+                 if d.role == 'infer' and d.get('enabled',True)]
+    if ds_name is None:
+        if len(infer_dcs) != 1:
+            raise ValueError(
+                f'give ds_name, one of {[d.name for d in infer_dcs]}')
+        dc = infer_dcs[0]
+    else:
+        dc = [d for d in config.data.datasets if d.name == ds_name][0]
+    sc = config.get_stream(dc.stream)
+    dd_scale = sc.var_scales[0]
+    dd_units = PHYSICAL_UNITS.get(sc.var_names[0])
+    
+    # channels, checked against the results
+    channel_df = get_channel_info(config,sc)
+    nchannel = infer_out['unet_out'].shape[2]
+    if len(channel_df) != nchannel:
+        raise ValueError(
+            f'config gives {len(channel_df)} channels {list(channel_df["name"])}, '
+            f'but the results have {nchannel}; is this the config of the models?')
+    
+    # the requested fields, with the singleton channel axis squeezed
+    out = dict(infer_out)
+    if 'component' in fields and 'component' not in out:
+        out['component'] = out['predictor'][None]*out['unet_out']
+    missing = [f for f in fields if f not in out]
+    if missing:
+        raise KeyError(f'{missing} not in results; available: {sorted(out)}')
+    field_dims = {
+        'predict':('model','frame','lat','lon'),
+        'point_flux':('model','frame','lat','lon'),
+        'target':('frame','lat','lon'),
+        'valid_mask':('frame','lat','lon'),
+        'unet_out':('model','frame','channel','lat','lon'),
+        'component':('model','frame','channel','lat','lon'),
+        'predictor':('frame','channel','lat','lon'),
+        'point_rate':('model','frame','source'),
+    }
+    arrays = {}
+    for field in fields:
+        value = np.asarray(out[field])
+        if field in ['predict','point_flux']:
+            value = value[:,:,0]
+        elif field == 'target':
+            value = value[:,0]
+        arrays[field] = value
+    
+    # physical units: DD fields divide by the DD scale; channel fields by theirs
+    if physical:
+        scales = channel_df['scale'].to_numpy()[:,None,None]
+        for field in ['predict','point_flux','target','component']:
+            if field in arrays:
+                arrays[field] = arrays[field]/dd_scale
+        if 'predictor' in arrays:
+            arrays['predictor'] = arrays['predictor']/scales
+        if 'unet_out' in arrays:
+            # contribution = coefficient x predictor holds in both unit systems
+            arrays['unet_out'] = arrays['unet_out']*scales/dd_scale
+    
+    if mean_models:
+        for field,dims in field_dims.items():
+            if field in arrays and dims[0] == 'model':
+                arrays[field] = np.nanmean(arrays[field],axis=0)
+        field_dims = {f:d[1:] if d[0] == 'model' else d for f,d in field_dims.items()}
+    
+    # frames -> (time, local_hour) when every interval has every local hour
+    frame_df = out['frame_df'].reset_index(drop=True)
+    local_hours = np.unique(frame_df['local_hour'])
+    nlh = len(local_hours)
+    split_hours = len(frame_df) % nlh == 0 and np.array_equal(
+        frame_df['local_hour'].to_numpy().reshape(-1,nlh),
+        np.tile(local_hours,(len(frame_df)//nlh,1)))
+    if split_hours:
+        time_df = frame_df.iloc[::nlh].reset_index(drop=True)
+        for field in arrays:
+            dims = field_dims[field]
+            iframe = dims.index('frame')
+            shape = arrays[field].shape
+            arrays[field] = arrays[field].reshape(
+                shape[:iframe]+(len(time_df),nlh)+shape[iframe+1:])
+        field_dims = {f:tuple(x for dim in d for x in (
+            ('time','local_hour') if dim == 'frame' else (dim,))) for f,d in field_dims.items()}
+        time_dim = 'time'
+    else: # e.g., frames of several specs mixed: keep one frame dimension
+        time_df = frame_df
+        time_dim = 'frame'
+    
+    # descriptions of the fields
+    scaled = lambda units,scale: units if (physical or units is None) else f'{scale:g} x {units}'
+    field_attrs = {
+        'predict':dict(
+            long_name=f'modeled {sc.var_names[0]}',units=scaled(dd_units,dd_scale),
+            description='psf(sum of components with psf_applied=1 + point_flux) '
+            '+ sum of components with psf_applied=0'),
+        'target':dict(
+            long_name=f'observed {sc.var_names[0]}',units=scaled(dd_units,dd_scale),
+            description='l3 data aggregated over each time interval and local hour; '
+            'nan where valid_mask is 0'),
+        'valid_mask':dict(
+            long_name='valid observation',
+            description=f'num_samples > {sc.min_num_samples} and total_sample_weight > 0'),
+        'point_flux':dict(
+            long_name='point-source flux',units=scaled(dd_units,dd_scale),
+            description='point-source rates placed at their pixels, before the psf'),
+        'point_rate':dict(long_name='point-source emission rate',units='mol s-1'),
+        'unet_out':dict(
+            long_name='coefficient of each predictor channel',
+            description='component = unet_out x predictor; emission factors for '
+            'land types, rates for chemistry/topography terms; units per channel '
+            'in coefficient_units'),
+        'predictor':dict(
+            long_name='predictor channels',
+            description='model inputs; units per channel in channel_units'),
+        'component':dict(
+            long_name=f'contribution of each channel to {sc.var_names[0]}',
+            units=scaled(dd_units,dd_scale),
+            description='unet_out x predictor, before the psf for channels with psf_applied=1'),
+    }
+    
+    with Ds_nc(path,'w') as nc:
+        # dimensions and coordinates
+        nc.createDimension('lat',len(out['ygrid']))
+        nc.createDimension('lon',len(out['xgrid']))
+        lat = nc.createVariable('lat','f8',('lat',))
+        lat[:] = out['ygrid']
+        lat.setncatts(dict(units='degrees_north',long_name='latitude of pixel centers'))
+        lon = nc.createVariable('lon','f8',('lon',))
+        lon[:] = out['xgrid']
+        lon.setncatts(dict(units='degrees_east',long_name='longitude of pixel centers'))
+        
+        nc.createDimension(time_dim,len(time_df))
+        nc.createDimension('nv',2)
+        time_units = f'days since {config.data.base_year}-01-01 00:00:00'
+        to_days = lambda col: (
+            (pd.DatetimeIndex(time_df[col])-pd.Timestamp(config.data.base_year,1,1))
+            /pd.Timedelta('1D')).to_numpy()
+        time = nc.createVariable('time','f8',(time_dim,))
+        time[:] = to_days('mid')
+        time.setncatts(dict(units=time_units,calendar='standard',bounds='time_bnds',
+                            long_name='middle of the aggregation interval, local time'))
+        time_bnds = nc.createVariable('time_bnds','f8',(time_dim,'nv'))
+        time_bnds[:] = np.stack([to_days('start'),to_days('end')],axis=1)
+        time_bnds.setncatts(dict(units=time_units,long_name='interval start, end (exclusive)'))
+        ispec = nc.createVariable('ispec','i4',(time_dim,))
+        ispec[:] = time_df['ispec'].to_numpy()
+        ispec.long_name = 'index of (interval, offset) in the specs attribute'
+        if 'icdl' in time_df and config.data.cdl.enabled:
+            cdl_year = nc.createVariable('cdl_year','i4',(time_dim,))
+            cdl_year[:] = np.asarray(config.data.cdl.years)[time_df['icdl'].to_numpy()]
+            cdl_year.long_name = 'year of the land cover used'
+        if split_hours:
+            nc.createDimension('local_hour',nlh)
+            lh = nc.createVariable('local_hour','f8',('local_hour',))
+            lh[:] = local_hours
+        else:
+            lh = nc.createVariable('local_hour','f8',('frame',))
+            lh[:] = frame_df['local_hour'].to_numpy()
+        lh.setncatts(dict(units='hour',long_name='local solar hour'))
+        
+        if any('channel' in field_dims[f] for f in arrays):
+            nc.createDimension('channel',len(channel_df))
+            channel = nc.createVariable('channel',str,('channel',))
+            for i,name in enumerate(channel_df['name']):
+                channel[i] = name
+            channel.long_name = 'predictor channel'
+            for col,dtype in [('scale','f8'),('psf_applied','i1')]:
+                var = nc.createVariable(f'channel_{col}',dtype,('channel',))
+                var[:] = channel_df[col].to_numpy()
+            nc['channel_scale'].description = \
+            'model input = physical predictor x channel_scale (cdl: channel_scales x cafo.scaling)'
+            nc['channel_psf_applied'].description = '1 if the channel contribution is blurred by the psf'
+            channel_units = nc.createVariable('channel_units',str,('channel',))
+            coefficient_units = nc.createVariable('coefficient_units',str,('channel',))
+            for i,(units,scale) in enumerate(zip(channel_df['units'],channel_df['scale'])):
+                units = units if isinstance(units,str) else 'unknown' # nan in pandas
+                channel_units[i] = scaled(units,scale)
+                if units == '1':
+                    coefficient_units[i] = dd_units or 'unknown'
+                elif dd_units == f'{units} s-1':
+                    coefficient_units[i] = 's-1'
+                else:
+                    coefficient_units[i] = f'({dd_units}) / ({units})'
+                if not physical:
+                    coefficient_units[i] = f'{dd_scale/scale:g} x {coefficient_units[i]}'
+        
+        if any(d[0] == 'model' for f,d in field_dims.items() if f in arrays):
+            nmodel = next(arrays[f].shape[0] for f in arrays if field_dims[f][0] == 'model')
+            nc.createDimension('model',nmodel)
+            model = nc.createVariable('model','i4',('model',))
+            model[:] = np.arange(nmodel)
+            model.long_name = 'index of the model (fold/seed) in the Inferencer'
+        
+        if 'point_rate' in arrays:
+            nsource = arrays['point_rate'].shape[-1]
+            nc.createDimension('source',nsource)
+            source = nc.createVariable('source','i8',('source',))
+            if pss_df is not None:
+                source[:] = pss_df.index.to_numpy()
+                source.long_name = 'facility id'
+                for col,name in [('latitude','source_lat'),('longitude','source_lon')]:
+                    var = nc.createVariable(name,'f8',('source',))
+                    var[:] = pss_df[col].to_numpy()
+                if 'facilityName' in pss_df:
+                    names = nc.createVariable('source_name',str,('source',))
+                    for i,name in enumerate(pss_df['facilityName']):
+                        names[i] = str(name)
+            else:
+                source[:] = np.arange(nsource)
+                source.long_name = 'point-source index; give pss_df for facility ids'
+        
+        # data
+        for field,value in arrays.items():
+            if field == 'valid_mask':
+                var = nc.createVariable(field,'u1',field_dims[field],zlib=True,complevel=4)
+                var[:] = value.astype(np.uint8)
+            else:
+                var = nc.createVariable(
+                    field,'f4',field_dims[field],zlib=True,complevel=4,fill_value=np.nan)
+                var[:] = value.astype(np.float32)
+            var.setncatts({k:v for k,v in field_attrs[field].items() if v is not None})
+            if field != 'valid_mask' and not physical:
+                var.stored_as = 'model units: physical value x scale'
+        
+        # global attributes from config
+        window = dc.window or sc.domain
+        specs = [f'({i},{o})' for i,o in time_df[['interval','offset']].drop_duplicates(
+        ).itertuples(index=False)]
+        attrs = {
+            'title':f'IDS v05 inference, {dc.name}',
+            'Conventions':'CF-1.8',
+            'history':f'created {pd.Timestamp.now():%Y-%m-%d %H:%M}',
+            'run_id':config.experiment.run_id,
+            'dataset':dc.name,
+            'stream':sc.name,
+            'l3_path_pattern':sc.path_pattern,
+            'grid_size':sc.grid_size,
+            'west':window.west,'east':window.east,'south':window.south,'north':window.north,
+            'base_year':config.data.base_year,
+            'specs':', '.join(specs),
+            'var_names':', '.join(sc.var_names),
+            'var_scales':list(sc.var_scales),
+            'units':'physical' if physical else 'model (physical x scale)',
+            'n_models_averaged':int(np.asarray(out['predict']).shape[0]) if mean_models else 0,
+            'xnames':', '.join(config.model.xnames),
+            'yname':config.model.yname,
+            'psf_idx':sc.get('psf_idx',0),
+            'point_sources':int(config.model.point.enabled),
+            'cdl_name_codes':str(config.data.cdl.name_codes) if config.data.cdl.enabled else 'None',
+            'cafo_scaling':config.data.cdl.cafo.scaling if config.data.cdl.cafo.enabled else 1.,
+            'random_error_method':sc.random_error.method
+        }
+        if dump_config:
+            attrs.update({'config':yaml.safe_dump(config._config.to_dict(),sort_keys=False)})
+        attrs.update(extra_attrs or {})
+        nc.setncatts({k:_attr_value(v) for k,v in attrs.items()})

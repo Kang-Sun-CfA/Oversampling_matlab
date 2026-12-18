@@ -686,8 +686,11 @@ class CropDataset(Dataset):
     wesnmost:
         global bounds normalizing lon/lat, the same for all streams and grids
     jitter_kw:
-        None for no jitter, or {'p_jitter':1.,'lh_span':1.}; the fractional year 
-        span is the interval length of each frame
+        None for no jitter, or {'p_jitter':1.,'lh_span':1.,'oversampling':1.}.
+        time is jittered uniformly in a window of oversampling x the frame's 
+        interval, centered on the frame; > 1 lets neighboring frames, from 
+        independent days, share time stamps, so a crop's time no longer 
+        identifies its frame's noise. local hour is jittered in lh_span hours
     '''
     def __init__(
         self,stream,role='train',ifold=0,specs=None,
@@ -871,7 +874,9 @@ class CropDataset(Dataset):
         time = torch.tensor([row['t'],row['local_hour']]).float()
         if not self.do_jitter:
             return time
-        span = torch.tensor([row['t_span'],self.jitter_kw.get('lh_span',0.)]).float()
+        # time window: oversampling x the interval; local hour window: lh_span
+        t_window = row['t_span']*self.jitter_kw.get('oversampling',1.)
+        span = torch.tensor([t_window,self.jitter_kw.get('lh_span',0.)]).float()
         return jitter_time(time,span,p_jitter=self.jitter_kw.get('p_jitter',1.))
     
     def plot_crop(

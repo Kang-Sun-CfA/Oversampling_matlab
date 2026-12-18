@@ -24,46 +24,48 @@ NO2_DEFAULT_CONFIG = {
         },
         # streams: one per (instrument product, grid), accumulating unit frames to
         # intervals. start/end use split.start/end by default and cannot go beyond
-        'streams':[{
-            'name':'tropomi_no2_0.1',
-            'path_pattern':'/projects/academic/kangsun/zolalaya/data/Cornbelt_NOx/'\
-            's5p_cornbelt/%Y/%m/CORNBELT_S5P_NO2_%Y_%m_%d.nc',
-            'start':None,'end':None,
-            'local_hours':[13.5],
-            'grid_size':0.1,# block_reduce target; native grid if equal
-            # streams sharing a psf: same instrument and DD method
-            'psf_idx':0,
-            'domain':{'west':-104,'east':-80.5,'south':36,'north':46},
-            # fields aggregated by Stream; must include var_names, and _xy/_rs 
-            # if random_error is xy_rs
-            'field_names':[
-                'column_amount_DD','column_amount_DD_xy','column_amount_DD_rs',
-                'column_amount','surface_altitude_DD'
-            ],
-            # fields returned by CropDataset in loss units; the first is the DD field
-            'var_names':['column_amount_DD','column_amount','surface_altitude_DD'],
-            'var_scales':[1e9,-1e4,-1e6],# very important, vcd and wt need flipping
-            'min_num_samples':0.7,
-            'random_error':{
-                'method':'clt',# clt or xy_rs
-                'sigma0':1e-8,# clt: error at one layer of coverage, physical units
-                'xy_rs_coeffs':[1.02,18.21],# xy_rs: 0.5*std(xy-rs)*(a+b*grid_size)
-                'fallback':1e3# loss units, if the estimate is not finite
-            },
-            # all (interval,offset) specs per role, aggregated in one pass. 
-            # specs a dataset uses must be next to each other here
-            'train':{
-                'specs':[
-                    ['91D','0D'],['91D','30D'],['91D','60D'],
-                    ['35D','0D'],['35D','17D'],
-                    ['28D','0D'],['28D','14D']
+        'streams':[
+            {
+                'name':'tropomi_no2_0.1',
+                'path_pattern':'/projects/academic/kangsun/zolalaya/data/Cornbelt_NOx/'\
+                's5p_cornbelt/%Y/%m/CORNBELT_S5P_NO2_%Y_%m_%d.nc',
+                'start':None,'end':None,
+                'local_hours':[13.5],
+                'grid_size':0.1,# block_reduce target; native grid if equal
+                # streams sharing a psf: same instrument and DD method
+                'psf_idx':0,
+                'domain':{'west':-104,'east':-80.5,'south':36,'north':46},
+                # fields aggregated by Stream; must include var_names, and _xy/_rs 
+                # if random_error is xy_rs
+                'field_names':[
+                    'column_amount_DD','column_amount_DD_xy','column_amount_DD_rs',
+                    'column_amount','surface_altitude_DD'
                 ],
-                'min_coverage':0.# option to remove truncated intervals
-            },
-            'val':{'specs':[['1M','0D']],'min_coverage':0.},
-            # infer: all dates, no folds, for mosaicking and model evaluation
-            'infer':{'specs':[['1M','0D']],'min_coverage':0.}
-        }],
+                # fields returned by CropDataset in loss units; the first is the DD field
+                'var_names':['column_amount_DD','column_amount','surface_altitude_DD'],
+                'var_scales':[1e9,-1e4,-1e6],# very important, vcd and wt need flipping
+                'min_num_samples':0.7,
+                'random_error':{
+                    'method':'clt',# clt or xy_rs
+                    'sigma0':1e-8,# clt: error at one layer of coverage, physical units
+                    'xy_rs_coeffs':[1.02,18.21],# xy_rs: 0.5*std(xy-rs)*(a+b*grid_size)
+                    'fallback':1e3# loss units, if the estimate is not finite
+                },
+                # all (interval,offset) specs per role, aggregated in one pass. 
+                # specs a dataset uses must be next to each other here
+                'train':{
+                    'specs':[
+                        ['91D','0D'],['91D','30D'],['91D','60D'],
+                        ['35D','0D'],['35D','17D'],
+                        ['28D','0D'],['28D','14D']
+                    ],
+                    'min_coverage':0.# option to remove truncated intervals
+                },
+                'val':{'specs':[['1M','0D']],'min_coverage':0.},
+                # infer: all dates, no folds, for mosaicking and model evaluation
+                'infer':{'specs':[['1M','0D']],'min_coverage':0.}
+            }
+        ],
         # datasets: views of a stream, sliced by space/time/role, then crop
         # window can be None (whole stream domain) or a wesn dict. min_valid_pixels
         # should be 0 for infer ds: every crop is kept, so mosaicked frames have no holes
@@ -75,7 +77,7 @@ NO2_DEFAULT_CONFIG = {
                 'crop':{'crop_y':64,'crop_x':64,'stride_y':8,'stride_x':8,'mode':'random'},
                 'min_valid_pixels':3,
                 'fraction':{'value':None,'milestone':[15,1,35,0],'scheduler':'cosine'},
-                'jitter':{'p_jitter':1.,'lh_span':0.}
+                'jitter':{'p_jitter':1.,'lh_span':0.,'oversampling':1.}
             },
             {
                 'name':'train_35d','enabled':True,'stream':'tropomi_no2_0.1','role':'train',
@@ -84,7 +86,7 @@ NO2_DEFAULT_CONFIG = {
                 'crop':{'crop_y':64,'crop_x':64,'stride_y':8,'stride_x':8,'mode':'random'},
                 'min_valid_pixels':3,
                 'fraction':{'value':None,'milestone':[15,0,35,0.5],'scheduler':'cosine'},
-                'jitter':{'p_jitter':1.,'lh_span':0.}
+                'jitter':{'p_jitter':1.,'lh_span':0.,'oversampling':1.}
             },
             {
                 'name':'train_28d','enabled':True,'stream':'tropomi_no2_0.1','role':'train',
@@ -93,7 +95,7 @@ NO2_DEFAULT_CONFIG = {
                 'crop':{'crop_y':64,'crop_x':64,'stride_y':8,'stride_x':8,'mode':'random'},
                 'min_valid_pixels':3,
                 'fraction':{'value':None,'milestone':[15,0,35,0.5],'scheduler':'cosine'},
-                'jitter':{'p_jitter':1.,'lh_span':0.}
+                'jitter':{'p_jitter':1.,'lh_span':0.,'oversampling':1.}
             },
             {
                 'name':'val_all','enabled':True,'stream':'tropomi_no2_0.1','role':'val',
@@ -158,7 +160,7 @@ NO2_DEFAULT_CONFIG = {
                 'fid_blacklist':[2876,1167],
                 # None loads all hours; each frame is compared at the CEMS hour 
                 # holding its local hour (13 for 13.5). a list, e.g., [13] for 
-                # tropomi only, lhs list for tempo
+                # tropomi only, saves memory
                 'local_hours':None,
                 'rolling_window':'30d'
             }
@@ -190,7 +192,7 @@ NO2_DEFAULT_CONFIG = {
             'weight':{'value':None,'milestone':[0,0,50,0],'scheduler':'linear'},
             'B_weight':{'value':None,'milestone':[0,0,50,0],'scheduler':'linear'},
             'scale_weights':[1,0.5,0.5,0.25],
-            'channel_weights':[10,5,1,1,1,1,0.1,0.1,0.1,1],
+            'channel_weights':1.,
             'output_ssc':True
         },
         'correlation_loss':{
@@ -365,7 +367,7 @@ NH3_DEFAULT_CONFIG = {
                 'crop':{'crop_y':64,'crop_x':64,'stride_y':8,'stride_x':8,'mode':'random'},
                 'min_valid_pixels':3,
                 'fraction':{'value':None,'milestone':[15,1,35,0],'scheduler':'cosine'},
-                'jitter':{'p_jitter':1.,'lh_span':0.}
+                'jitter':{'p_jitter':1.,'lh_span':0.,'oversampling':1.}
             },
             {
                 'name':'iasi_train_1M','enabled':True,'stream':'iasi','role':'train',
@@ -374,7 +376,7 @@ NH3_DEFAULT_CONFIG = {
                 'crop':{'crop_y':64,'crop_x':64,'stride_y':8,'stride_x':8,'mode':'random'},
                 'min_valid_pixels':3,
                 'fraction':{'value':None,'milestone':[15,0,35,1],'scheduler':'cosine'},
-                'jitter':{'p_jitter':1.,'lh_span':0.}
+                'jitter':{'p_jitter':1.,'lh_span':0.,'oversampling':1.}
             },
             {
                 'name':'iasi_val','enabled':True,'stream':'iasi','role':'val',
@@ -397,7 +399,7 @@ NH3_DEFAULT_CONFIG = {
                 'crop':{'crop_y':64,'crop_x':64,'stride_y':8,'stride_x':8,'mode':'random'},
                 'min_valid_pixels':3,
                 'fraction':{'value':None,'milestone':[15,1,35,0],'scheduler':'cosine'},
-                'jitter':{'p_jitter':1.,'lh_span':0.}
+                'jitter':{'p_jitter':1.,'lh_span':0.,'oversampling':1.}
             },
             {
                 'name':'cris_train_1M','enabled':True,'stream':'cris','role':'train',
@@ -406,7 +408,7 @@ NH3_DEFAULT_CONFIG = {
                 'crop':{'crop_y':64,'crop_x':64,'stride_y':8,'stride_x':8,'mode':'random'},
                 'min_valid_pixels':3,
                 'fraction':{'value':None,'milestone':[15,0,35,1],'scheduler':'cosine'},
-                'jitter':{'p_jitter':1.,'lh_span':0.}
+                'jitter':{'p_jitter':1.,'lh_span':0.,'oversampling':1.}
             },
             {
                 'name':'cris_val','enabled':True,'stream':'cris','role':'val',
@@ -858,6 +860,8 @@ class Config:
                     f'in stream {ds.stream} {ds.role} specs')
             if ds.role != 'train' and ds.get('jitter') is not None:
                 self.logger.warning(f'dataset {ds.name}: jitter on a {ds.role} set')
+            if ds.get('jitter') is not None and ds.jitter.get('oversampling',1.) < 0:
+                self.logger.error(f'dataset {ds.name}: jitter oversampling must be >= 0')
             if ds.role != 'train' and ds.crop.get('mode','fixed') != 'fixed':
                 self.logger.warning(f'dataset {ds.name}: random crops on a {ds.role} set')
             if ds.role == 'infer' and ds.get('min_valid_pixels',0) > 0:
